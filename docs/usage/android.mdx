@@ -1,0 +1,65 @@
+---
+title: Android assessment
+description: Review an APK with JADX in the standard sandbox, or run fixed Android baseline checks.
+---
+
+## Agent-driven static analysis
+
+The standard sandbox Dockerfile includes Java, the Android toolchain, Androguard,
+and JADX. APK static review uses this single sandbox image; no host Android SDK,
+emulator, or device connection is needed. Configure your model credentials and
+start Docker before running the scan.
+
+To try this branch locally, build the standard Dockerfile once. Published images
+from before this change do not include the new tools.
+
+```bash
+uv sync --frozen
+docker build -f containers/Dockerfile -t strix-sandbox:local .
+
+mkdir -p android-scan/target
+cp /path/to/release.apk android-scan/target/input.apk
+
+STRIX_IMAGE=strix-sandbox:local uv run strix -n \
+  --target android-scan/target \
+  --skills android_static,jadx --scope-mode full \
+  --scan-mode quick --max-budget 5
+```
+
+The image override selects your local build. Once a published standard sandbox
+includes these tools, the same scan can use that image without an Android-specific
+override.
+
+Use a **directory containing the APK** as the target. Passing an APK directly
+selects the separate fixed baseline below. Agent reports
+are written to `strix_runs/<run-name>/`, including `penetration_test_report.md`,
+`vulnerabilities.json`, and `run.json`.
+
+## Fixed Android baseline (no agent)
+
+Run one app per assessment. A direct APK target selects the baseline; there is no flag for it. Pass a single installable APK, optionally with the local checkout it was built from. Use a universal or ABI-compatible APK rather than an app bundle or a split APK set. A directory on its own is a normal agent scan.
+
+```bash
+strix -t ./release.apk                    # packaged artifact only
+strix -t ./release.apk -t ./android-app   # compare source and artifact
+```
+
+### Static analysis
+
+Install a Java runtime compatible with your Android SDK, [SDK Command-line Tools](https://developer.android.com/tools/apkanalyzer) (`apkanalyzer`), and [Build Tools](https://developer.android.com/tools/releases/build-tools) (`apksigner`, `aapt2`). Set `JAVA_HOME` and `ANDROID_HOME` to the installed JDK/JRE and SDK, or add the tools to `PATH`. No device, Docker daemon, or model credentials are required. The profile never runs Gradle or executes code from the checkout.
+
+| Input | Evidence |
+|---|---|
+| APK | SHA-256 of the analyzed bytes, application ID, SDK declarations, declared permissions, native ABIs, verified signing schemes and signer certificate SHA-256. Checks packaged debuggability, backup policy, cleartext declaration and referenced network policy resources. |
+| Source | Manifest declarations by source set, network-policy XML, literal Gradle debuggability settings, and Java/Kotlin WebView debugging and universal file URL access settings. Source observations link to paths and lines. |
+| APK and source | Compares source and packaged declarations side by side. A debug overlay is not evidence that a release APK is debuggable. Package findings are based on the compiled manifest. The comparison does not establish that the supplied revision produced the APK. |
+
+These are fixed baseline checks. Source rules do not resolve control flow, merge manifests, or evaluate Gradle, and the package profile does not analyze DEX or native code. A cleartext declaration is a policy observation, not evidence of transmitted data. A successful signature verification confirms integrity, not the signer's identity or trustworthiness.
+
+### Results and CI
+
+`strix_runs/android_<id>/android/assessment.json` contains the per-stage evidence, comparisons and errors. The same run includes `run.json`, `penetration_test_report.md`, `vulnerabilities.json`, and `findings.sarif`. If a stage cannot complete, the evidence already collected from the other stage is preserved.
+
+Exit codes are `0` for a complete profile without gating findings, `2` for findings at or above the threshold (default: any finding), and `1` for incomplete assessments. Use `-n --fail-on medium` for a CI gate. Invalid CLI inputs are argparse usage errors (exit `2`, no report).
+
+To verify the integration from a checkout, run `uv run pytest tests/test_android_assessment.py`. With a JDK, SDK Build Tools, Command-line Tools and an SDK platform installed, the suite builds and signs debug and release fixtures and checks real binary manifests and resources.

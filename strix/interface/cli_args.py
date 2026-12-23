@@ -411,6 +411,23 @@ Strix Cloud:
     # transcript shows as their opening message.
     args.user_instruction = args.instruction or None
 
+    from strix.android.targets import android_targets, looks_like_apk
+    from strix.interface.utils import read_target_list_file
+
+    android_inputs = list(args.target or [])
+    try:
+        for target_list in args.target_list or []:
+            android_inputs.extend(read_target_list_file(target_list))
+        # A direct APK target selects the fixed baseline; nothing else does.
+        args.android_baseline = any(looks_like_apk(t) for t in android_inputs)
+        if args.android_baseline:
+            if args.resume is not None:
+                parser.error("Fixed Android assessments cannot resume an agent scan")
+            args.targets_info = android_targets(android_inputs)
+            return args
+    except ValueError as error:
+        parser.error(str(error))
+
     if args.resume is not None:
         if args.target or args.target_list:
             parser.error(
