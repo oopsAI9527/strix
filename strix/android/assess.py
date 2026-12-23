@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import subprocess
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
+from strix.android import worker
 from strix.android.apk import inspect_apk, snapshot
 from strix.android.static import Stage, inspect_source
 from strix.core.paths import run_dir_for
@@ -20,6 +25,94 @@ from strix.report.writer import (
     write_run_record,
     write_vulnerabilities,
 )
+
+
+def worker_available() -> bool:
+    """Whether a redroid worker is set up: an SSH alias, or local docker, adb and the image.
+
+    The launch profile never pulls, so a pulled image is what marks a host as a worker.
+    """
+    if os.environ.get("STRIX_ANDROID_WORKER"):
+        return True
+    docker = shutil.which("docker")
+    if not docker or not shutil.which("adb"):
+        return False
+    env = dict(os.environ)
+    image = env.get("STRIX_ANDROID_IMAGE", worker.DEFAULT_IMAGE)
+    try:
+        worker.command([docker, "image", "inspect", "--format", "{{.Id}}", "--", image], env, 15)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
+def submit_device(apk: Path, stage: Stage) -> dict[str, Any]:
+    result = worker.initial_result()
+    metadata = stage.metadata
+    package = metadata.get("manifests", {}).get("AndroidManifest.xml", {}).get("package")
+    if (
+        not metadata.get("signature_verified")
+        or not package
+        or not worker.PACKAGE.fullmatch(package)
+    ):
+        result["errors"].append(
+            "Device checks need a verified, readable APK with an application ID."
+        )
+        return result
+    remote = os.environ.get("STRIX_ANDROID_WORKER")
+    if not remote:
+        return worker.run_device(apk, package)
+    # Only an SSH config alias and validated identifiers cross the remote-shell boundary.
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", remote):
+        raise ValueError("STRIX_ANDROID_WORKER must be an SSH config host alias")
+    digest = metadata["sha256"]
+    with apk.open("rb") as stream:
+        proc = subprocess.run(  # noqa: S603 -- validated SSH alias and identifiers
+            [  # noqa: S607
+                "ssh",
+                "-T",
+                "-oBatchMode=yes",
+                "-oConnectTimeout=10",
+                "--",
+                remote,
+                "strix-android-worker",
+                package,
+                digest,
+            ],
+            stdin=stream,
+            capture_output=True,
+            timeout=960,
+            check=False,
+        )
+    if proc.returncode:
+        raise ValueError(
+            f"Remote Android worker failed: {proc.stderr.decode(errors='replace')[-600:]}"
+        )
+    raw = json.loads(proc.stdout)
+    if not isinstance(raw, dict):
+        raise TypeError("Invalid Android worker reply")
+    reply = cast("dict[str, Any]", raw)
+    if (
+        reply.get("sha256") != digest
+        or reply.get("profile") != worker.PROFILE
+        or reply.get("status") not in ("not_run", "incomplete", "completed")
+        or not isinstance(reply.get("errors"), list)
+    ):
+        raise ValueError("Invalid or mismatched Android worker reply")
+    if reply["status"] == "completed" and (
+        reply.get("cleanup") != "removed"
+        or reply.get("errors")
+        or reply.get("checks")
+        != {
+            "boot": "passed",
+            "install": "passed",
+            "launch": "passed",
+            "permissions": "observed",
+            "crash_sample": "observed",
+        }
+    ):
+        raise ValueError("Worker reported completion without completing the device profile")
+    return reply
 
 
 def compare(stages: dict[str, Stage]) -> list[str]:
@@ -43,6 +136,7 @@ def publish(
     folder: Path,
     record: dict[str, Any],
     stages: dict[str, Stage],
+    device: dict[str, Any],
     status: str,
 ) -> list[dict[str, Any]]:
     lines = [
@@ -87,12 +181,17 @@ def publish(
     comparisons = compare(stages)
     if comparisons:
         lines.extend(["", "### Source and packaged settings", *comparisons])
+    lines.extend(["", f"### Device: {device['status']}", *device.get("errors", [])])
+    if detail := device.get("detail"):
+        lines.append(detail)
+    lines.extend(f"- {k}: {v}" for k, v in device.get("checks", {}).items())
     lines.append("\nSee `android/assessment.json` for metadata and individual check results.")
     assessment = {
         "profile": "android-baseline-v1",
         "status": status,
         "stages": {k: asdict(v) for k, v in stages.items()},
         "comparisons": comparisons,
+        "device": device,
     }
     atomic_write_text(folder / "android" / "assessment.json", json.dumps(assessment, indent=2))
     write_executive_report(folder, "\n".join(lines))
@@ -100,7 +199,11 @@ def publish(
     write_sarif(folder, findings)
     write_run_record(
         folder,
-        {**record, "status": status, "end_time": datetime.now(UTC).isoformat()},
+        {
+            **record,
+            "status": status,
+            "end_time": datetime.now(UTC).isoformat() if status != "running" else None,
+        },
     )
     return findings
 
@@ -111,10 +214,21 @@ def run_assessment(targets: list[dict[str, Any]]) -> tuple[Path, str, list[dict[
     record = {
         "run_name": folder.name,
         "targets_info": targets,
-        "scan_mode": "android-static",
+        "scan_mode": "android-baseline",
         "start_time": datetime.now(UTC).isoformat(),
     }
     stages: dict[str, Stage] = {}
+    # The launch profile is not a mode: it runs whenever a worker is set up.
+    launch = worker_available()
+    device: dict[str, Any] = (
+        worker.initial_result()
+        if launch
+        else {
+            "profile": worker.PROFILE,
+            "status": "not_configured",
+            "detail": "No redroid worker is set up, so the APK was not installed or launched.",
+        }
+    )
     with TemporaryDirectory() as temp:
         staged = Path(temp) / "app.apk"
         for target in targets:
@@ -129,5 +243,23 @@ def run_assessment(targets: list[dict[str, Any]]) -> tuple[Path, str, list[dict[
                     inspect_source(path, stage)
             except (OSError, ValueError, OverflowError) as exc:
                 stage.errors.append(str(exc))
-    status = "incomplete" if any(s.errors for s in stages.values()) else "completed"
-    return folder, status, publish(folder, record, stages, status)
+        if launch:
+            # Checkpoint before reaching out to the worker. A worker outage must
+            # not discard the local source and APK evidence.
+            publish(folder, record, stages, device, "running")
+            try:
+                device = submit_device(staged, stages["apk"])
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+                device["errors"].append(str(exc))
+            except KeyboardInterrupt:
+                device["errors"].append(
+                    "Interrupted during device checks; device completion is unconfirmed."
+                )
+                publish(folder, record, stages, device, "interrupted")
+                raise
+    complete = not any(s.errors for s in stages.values()) and device["status"] in {
+        "not_configured",
+        "completed",
+    }
+    status = "completed" if complete else "incomplete"
+    return folder, status, publish(folder, record, stages, device, status)
